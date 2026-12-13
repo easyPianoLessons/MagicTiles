@@ -113,6 +113,9 @@
                 <button id="btn-mode-rhythm" class="px-2.5 py-1.5 rounded-lg text-indigo-200 hover:text-white transition">
                     🎵 Rhythm
                 </button>
+                <button id="btn-mode-listen" class="px-2.5 py-1.5 rounded-lg text-indigo-200 hover:text-white transition">
+                    👂 Listen
+                </button>
             </div>
 
             <!-- Speed Selector (Visible mainly in Rhythm Mode or affects fall speed) -->
@@ -140,6 +143,10 @@
         <div class="flex items-center gap-1.5 sm:gap-2 flex-wrap">
             <span class="text-indigo-300 font-bold hidden sm:inline">Helpers:</span>
             
+            <button id="toggle-onehand" class="px-2.5 py-1 rounded-lg font-bold">
+                <span>☝️</span> One Hand
+            </button>
+
             <button id="toggle-notes" class="px-2.5 py-1 rounded-lg font-bold bg-sky-500/30 text-sky-200 border border-sky-400/50 hover:bg-sky-500/40 transition flex items-center gap-1">
                 <span>🔤</span> Notes (C4)
             </button>
@@ -634,6 +641,7 @@
                 let absTicks = 0;
                 let runningStatus = 0;
                 const openNotes = new Map();
+                let trackName = '';
 
                 while (offset < chunkEnd) {
                     const delta = readVarLen();
@@ -664,6 +672,8 @@
                             openNotes.delete(id);
                             const durTicks = Math.max(division * 0.25, absTicks - startTick);
                             rawNotes.push({
+                                part: `${trk}:${channel}`,
+                                name: () => trackName,
                                 m: note,
                                 t: startTick / division,
                                 d: durTicks / division,
@@ -677,6 +687,10 @@
                     } else if (status === 0xFF) {
                         const metaType = view.getUint8(offset++);
                         const metaLen = readVarLen();
+                        if (metaType === 0x03) {
+                            trackName = '';
+                            for (let i = 0; i < metaLen; i++) trackName += String.fromCharCode(view.getUint8(offset + i));
+                        }
                         if (metaType === 0x51 && metaLen === 3 && absTicks < tempoTick) {
                             const mpqn = (view.getUint8(offset) << 16) | (view.getUint8(offset + 1) << 8) | view.getUint8(offset + 2);
                             bpm = Math.round(60000000 / mpqn);
@@ -691,31 +705,55 @@
                 offset = chunkEnd;
             }
 
+            // Some files put drums on other channels, so check track names too
+            for (let i = rawNotes.length - 1; i >= 0; i--) {
+                if (/drum|percussion/i.test(rawNotes[i].name())) rawNotes.splice(i, 1);
+            }
+
             if (rawNotes.length === 0) {
                 throw new Error('No playable notes found in this MIDI file.');
             }
 
             // Sort chronologically & auto-transpose notes into our 2-octave range (C4=60 to B5=83)
-            rawNotes.sort((a, b) => a.t - b.t);
+            rawNotes.sort((a, b) => a.t - b.t || b.m - a.m); // highest first in chords
             const firstBeat = rawNotes[0].t;
-            // Shift the whole song by one octave amount so the melody keeps its shape
-            const fits = k => rawNotes.filter(n => n.m + 12 * k >= START_MIDI && n.m + 12 * k <= END_MIDI).length;
-            const shift = [0, 1, -1, 2, -2, 3, -3, 4, -4].reduce((best, k) => fits(k) > fits(best) ? k : best, 0);
-            const seen = new Set();
-            const transposedNotes = [];
+            // The tune: a part labelled as melody or right hand, otherwise the highest-pitched part
+            const parts = new Map();
             for (const n of rawNotes) {
-                const m = foldIntoRange(n.m + 12 * shift);
-                const t = Number((n.t - firstBeat).toFixed(3));
-                const id = `${m}@${t.toFixed(2)}`;
-                if (seen.has(id)) continue; // two tiles on one key at once can't be played
-                seen.add(id);
-                transposedNotes.push({ m, t, d: Math.max(0.25, Number(n.d.toFixed(3))), f: null });
+                if (!parts.has(n.part)) parts.set(n.part, []);
+                parts.get(n.part).push(n);
             }
+            const candidates = [...parts.values()].filter(list => list.length >= 8);
+            const average = list => list.reduce((sum, n) => sum + n.m, 0) / list.length;
+            const largest = Math.max(...candidates.map(list => list.length));
+            const labelled = [/melody|vocal|voice|lead/i, /right/i]
+                .map(label => candidates.find(list => label.test(list[0].name()))).find(Boolean);
+            const tune = labelled || candidates.filter(list => list.length >= largest * 0.3) // ignore sparse decorations
+                .sort((a, b) => average(b) - average(a))[0] || rawNotes;
+
+            // Shift by whole octaves so the tune keeps its shape on the keyboard
+            const fits = k => tune.filter(n => n.m + 12 * k >= START_MIDI && n.m + 12 * k <= END_MIDI).length;
+            const shift = [0, 1, -1, 2, -2, 3, -3, 4, -4].reduce((best, k) => fits(k) > fits(best) ? k : best, 0);
+            const toKeyboard = list => {
+                const seen = new Set();
+                const out = [];
+                for (const n of list) {
+                    const m = foldIntoRange(n.m + 12 * shift);
+                    const t = Number((n.t - firstBeat).toFixed(3));
+                    const id = `${m}@${t.toFixed(2)}`;
+                    if (seen.has(id)) continue; // two tiles on one key at once can't be played
+                    seen.add(id);
+                    out.push({ m, p: n.m, t, d: Math.max(0.25, Number(n.d.toFixed(3))), f: null });
+                }
+                return out;
+            };
+            const transposedNotes = toKeyboard(rawNotes);
 
             return {
                 title: fileName.replace(/\.(mid|midi)$/i, ''),
                 bpm: Math.min(200, Math.max(40, bpm)),
-                notes: transposedNotes
+                notes: transposedNotes,
+                melody: toKeyboard(tune)
             };
         }
 
@@ -732,6 +770,7 @@
             totalBeats: 0,
 
             // Kid Learning Aid Toggles
+            oneHand: true,
             showNotes: true,
             showSolfege: true,
             showFingers: false,
@@ -874,12 +913,51 @@
         });
 
         // --- 8. SONG LOADING & GAMEPLAY LOGIC ---
+        // One-hand version: the top (melody) note only, skipping lower notes played under it
+        function melodyOnly(notes) {
+            const pitch = n => n.p ?? n.m;
+            const sorted = [...notes].sort((a, b) => a.t - b.t || pitch(b) - pitch(a));
+            const melody = [];
+            for (const note of sorted) {
+                const last = melody[melody.length - 1];
+                if (last && note.t - last.t < 0.1) continue;
+                if (last && note.t < last.t + last.d - 0.2 && pitch(note) < pitch(last)) continue;
+                melody.push(note);
+            }
+            return melody;
+        }
+
+        const autoNotes = new Map(); // midi -> beat at which Listen Mode lets go
+
+        function releaseAutoNotes(beat = Infinity) {
+            for (const [midi, endBeat] of autoNotes) {
+                if (beat < endBeat) continue;
+                triggerNoteOff(midi);
+                autoNotes.delete(midi);
+            }
+        }
+
+        function autoPlay(beat) {
+            releaseAutoNotes(beat);
+            for (const note of state.songNotes) {
+                if (note.hit || note.t > beat) continue;
+                note.hit = true;
+                autoNotes.set(note.m, note.t + note.d * 0.9);
+                state.pressedKeys.add(note.m);
+                state.keyGlows.set(note.m, 1);
+                synth.noteOn(note.m, 0.8);
+                const key = state.keyRects.get(note.m);
+                if (key) spawnParticles(key.x + key.w / 2, state.hitLineY, getNoteInfo(note.m).color.fill, 8);
+            }
+        }
+
         function loadSong(songKey, customSongObj = null) {
+            releaseAutoNotes();
             const song = customSongObj || BUILTIN_SONGS[songKey];
             if (!song) return;
 
             state.song = song;
-            state.songNotes = song.notes.map((n, idx) => ({
+            state.songNotes = (state.oneHand ? melodyOnly(song.melody || song.notes) : song.notes).map((n, idx) => ({
                 id: idx,
                 m: n.m,
                 t: n.t,
@@ -925,9 +1003,18 @@
             if (!state.isPlaying) {
                 elPromptIcon.textContent = '🎹';
                 elPromptTitle.textContent = state.song.title;
-                elPromptSub.textContent = state.mode === 'practice'
+                elPromptSub.textContent = state.mode === 'listen'
+                    ? 'Listen Mode: Press Start to hear the song!'
+                    : state.mode === 'practice'
                     ? 'Wait Mode: Press Start, then play each note at your own pace!'
                     : 'Rhythm Mode: Press Start and hit the tiles as they reach the line!';
+                return;
+            }
+
+            if (state.mode === 'listen') {
+                elPromptIcon.textContent = '👂';
+                elPromptTitle.textContent = 'Listen and Watch';
+                elPromptSub.textContent = 'See which keys light up, then try it yourself!';
                 return;
             }
 
@@ -959,6 +1046,7 @@
                 loadSong(state.currentSongKey, state.song);
             }
             state.isPlaying = play;
+            if (!play) releaseAutoNotes();
             elPlayIcon.textContent = play ? '⏸️' : '▶️';
             elPlayText.textContent = play ? 'Pause' : 'Start';
             updatePromptBanner();
@@ -980,7 +1068,7 @@
                 spawnParticles(keyRect.x + keyRect.w / 2, state.hitLineY, info.color.fill, 8);
             }
 
-            if (!state.isPlaying) return;
+            if (!state.isPlaying || state.mode === 'listen') return;
 
             // Check if this note matches an active falling tile
             evaluateNoteHit(midi);
@@ -1528,6 +1616,16 @@
             const beatsPerSec = (state.song.bpm / 60) * state.speed;
             let nextBeat = state.currentBeat + beatsPerSec * dt;
 
+            if (state.mode === 'listen') {
+                state.currentBeat = nextBeat;
+                autoPlay(nextBeat);
+                if (nextBeat >= state.totalBeats) { // rewind, no score screen
+                    setPlaying(false);
+                    loadSong(state.currentSongKey, state.song);
+                }
+                return;
+            }
+
             if (state.mode === 'practice') {
                 // In Wait Mode, pause right when the earliest unhit note reaches the hit line!
                 const nextUnhit = state.songNotes.find(n => !n.hit);
@@ -1749,25 +1847,21 @@
 
         loadRepoSongs().catch(() => showToast('⚠️ Could not load the online songs. Try again later.'));
 
-        btnPractice.addEventListener('click', () => {
-            state.mode = 'practice';
+        const btnListen = document.getElementById('btn-mode-listen');
+        const MODES = [
+            ['practice', btnPractice, 'bg-amber-400 text-indigo-950', '🐢 Wait Mode: Notes wait for you!'],
+            ['rhythm', btnRhythm, 'bg-pink-500 text-white', '🎵 Rhythm Mode: Play along with the beat!'],
+            ['listen', btnListen, 'bg-emerald-400 text-indigo-950', '👂 Listen Mode: Press Start and the piano plays itself!']
+        ];
+        MODES.forEach(([mode, button, activeClasses, message]) => button.addEventListener('click', () => {
             setPlaying(false);
+            state.mode = mode;
+            MODES.forEach(([, other]) => {
+                other.className = `px-2.5 py-1.5 rounded-lg transition ${other === button ? activeClasses + ' shadow' : 'text-indigo-200 hover:text-white'}`;
+            });
             loadSong(state.currentSongKey, state.song);
-            btnPractice.className = 'px-2.5 py-1.5 rounded-lg bg-amber-400 text-indigo-950 shadow transition';
-            btnRhythm.className = 'px-2.5 py-1.5 rounded-lg text-indigo-200 hover:text-white transition';
-            updatePromptBanner();
-            showToast('🐢 Wait Mode: Notes wait for you!');
-        });
-
-        btnRhythm.addEventListener('click', () => {
-            state.mode = 'rhythm';
-            setPlaying(false);
-            loadSong(state.currentSongKey, state.song);
-            btnRhythm.className = 'px-2.5 py-1.5 rounded-lg bg-pink-500 text-white shadow transition';
-            btnPractice.className = 'px-2.5 py-1.5 rounded-lg text-indigo-200 hover:text-white transition';
-            updatePromptBanner();
-            showToast('🎵 Rhythm Mode: Play along with the beat!');
-        });
+            showToast(message);
+        }));
 
         elSpeedSelect.addEventListener('change', (e) => {
             state.speed = parseFloat(e.target.value);
@@ -1799,6 +1893,16 @@
             });
         }
 
+        wireToggleButton(
+            'toggle-onehand', 'oneHand',
+            'bg-pink-500/40 text-pink-100 border-pink-400/60',
+            'bg-slate-800/60 text-slate-400 border-slate-600/50 hover:bg-slate-700/60'
+        );
+        document.getElementById('toggle-onehand').addEventListener('click', () => {
+            setPlaying(false);
+            loadSong(state.currentSongKey, state.song);
+            showToast(state.oneHand ? '☝️ One hand: melody only' : '🙌 Full song');
+        });
         wireToggleButton(
             'toggle-notes', 'showNotes',
             'bg-sky-500/30 text-sky-200 border-sky-400/50 hover:bg-sky-500/40',
