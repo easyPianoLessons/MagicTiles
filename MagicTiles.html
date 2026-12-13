@@ -98,8 +98,8 @@
             <!-- Upload Custom MIDI File Button -->
             <label for="midi-upload" class="cursor-pointer bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs sm:text-sm px-3 py-2 rounded-xl shadow transition flex items-center gap-1.5 border border-emerald-400/40" title="Load any .mid file">
                 <span>📂</span>
-                <span class="hidden md:inline">Load .MID</span>
-                <input type="file" id="midi-upload" accept=".mid,.midi" class="hidden">
+                <span>Load .MID</span>
+                <input type="file" id="midi-upload" accept=".mid,.midi,audio/midi" multiple class="hidden">
             </label>
         </div>
 
@@ -1669,34 +1669,85 @@
             loadSong(state.currentSongKey);
         });
 
-        elMidiUpload.addEventListener('change', (e) => {
-            const file = e.target.files[0];
-            if (!file) return;
+        const SAVED_KEY = 'magicKeys.songs';
 
-            const reader = new FileReader();
-            reader.onload = (ev) => {
+        function readSavedSongs() {
+            try { return JSON.parse(localStorage.getItem(SAVED_KEY)) || []; } catch { return []; }
+        }
+
+        // Keep loaded songs in this browser; a newer file replaces one with the same name
+        function saveSongs(songs) {
+            const names = songs.map(x => x.title);
+            const all = readSavedSongs().filter(x => !names.includes(x.title)).concat(songs);
+            try { localStorage.setItem(SAVED_KEY, JSON.stringify(all)); return true; } catch { return false; }
+        }
+
+        function addSongOption(song) {
+            const key = 'custom_' + song.title;
+            BUILTIN_SONGS[key] = song;
+            if (![...elSongSelect.options].some(o => o.value === key)) {
+                elSongSelect.add(new Option(`🎵 ${song.title}`, key));
+            }
+            return key;
+        }
+
+        function selectSong(key) {
+            elSongSelect.value = key;
+            state.currentSongKey = key;
+            setPlaying(false);
+            loadSong(key);
+        }
+
+        async function loadMidiFiles(fileList) {
+            const songs = [], failed = [];
+            for (const file of fileList) {
                 try {
-                    const parsedSong = parseStandardMidiFile(ev.target.result, file.name);
-                    const customKey = 'custom_' + Date.now();
-                    BUILTIN_SONGS[customKey] = parsedSong;
-
-                    const opt = document.createElement('option');
-                    opt.value = customKey;
-                    opt.textContent = `🎵 ${parsedSong.title}`;
-                    elSongSelect.appendChild(opt);
-                    elSongSelect.value = customKey;
-
-                    state.currentSongKey = customKey;
-                    setPlaying(false);
-                    loadSong(customKey, parsedSong);
-                    showToast(`✅ Loaded "${parsedSong.title}" (${parsedSong.notes.length} notes)`);
+                    if (!/\.midi?$/i.test(file.name)) throw new Error('not a .mid file');
+                    songs.push(parseStandardMidiFile(await file.arrayBuffer(), file.name));
                 } catch (err) {
-                    showToast(`⚠️ Could not read MIDI: ${err.message}`);
+                    failed.push(`${file.name} (${err.message})`);
                 }
-            };
-            reader.readAsArrayBuffer(file);
+            }
+            const keys = songs.map(addSongOption);
+            if (keys.length) selectSong(keys[0]);
+            const saved = !songs.length || saveSongs(songs);
+            if (failed.length) showToast(`⚠️ Could not load: ${failed.join(', ')}`);
+            else if (songs.length) showToast(`✅ Loaded ${songs.length} song(s)${saved ? '' : ', but could not save them'}`);
+        }
+
+        elMidiUpload.addEventListener('change', async (e) => {
+            await loadMidiFiles([...e.target.files]);
             e.target.value = '';
         });
+
+        // Drag .mid files from a folder onto the page
+        window.addEventListener('dragover', e => e.preventDefault());
+        window.addEventListener('drop', e => {
+            e.preventDefault();
+            loadMidiFiles([...e.dataTransfer.files]);
+        });
+
+        readSavedSongs().forEach(addSongOption);
+
+        // Songs uploaded to the repository's "midi" folder appear in the menu for every player
+        const SONG_FOLDER = 'https://api.github.com/repos/easyPianoLessons/MagicTiles/contents/midi';
+
+        async function loadRepoSongs() {
+            const response = await fetch(SONG_FOLDER);
+            if (response.status === 404) return; // no midi folder yet
+            if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+            const files = (await response.json()).filter(f => /\.midi?$/i.test(f.name));
+            for (const file of files) {
+                try {
+                    const data = await (await fetch(file.download_url)).arrayBuffer();
+                    addSongOption(parseStandardMidiFile(data, file.name));
+                } catch (err) {
+                    console.warn(`Skipped ${file.name}:`, err);
+                }
+            }
+        }
+
+        loadRepoSongs().catch(() => showToast('⚠️ Could not load the online songs. Try again later.'));
 
         btnPractice.addEventListener('click', () => {
             state.mode = 'practice';
