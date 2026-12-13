@@ -96,10 +96,10 @@
             </div>
 
             <!-- Upload Custom MIDI File Button -->
-            <label for="midi-upload" class="cursor-pointer bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs sm:text-sm px-3 py-2 rounded-xl shadow transition flex items-center gap-1.5 border border-emerald-400/40" title="Load any .mid file">
+            <label for="midi-upload" class="cursor-pointer bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs sm:text-sm px-3 py-2 rounded-xl shadow transition flex items-center gap-1.5 border border-emerald-400/40" title="Load a .mid or .json song">
                 <span>📂</span>
-                <span>Load .MID</span>
-                <input type="file" id="midi-upload" accept=".mid,.midi,audio/midi" multiple class="hidden">
+                <span>Load Song</span>
+                <input type="file" id="midi-upload" accept=".mid,.midi,.json,audio/midi" multiple class="hidden">
             </label>
         </div>
 
@@ -818,6 +818,23 @@
                 melody: toKeyboard(tune),
                 all: unique(rawNotes),
                 drums: unique(drums)
+            };
+        }
+
+        // Song files can be real MIDI, or the simple .json format
+        function parseSongFile(buffer, fileName) {
+            if (!/\.json$/i.test(fileName)) return parseStandardMidiFile(buffer, fileName);
+            const text = new TextDecoder().decode(buffer).replace(/```(json)?/g, '').trim();
+            const data = JSON.parse(text);
+            const notes = (Array.isArray(data.notes) ? data.notes : [])
+                .filter(n => Number.isFinite(n.m) && Number.isFinite(n.t) && n.t >= 0 && n.d > 0)
+                .map(n => ({ m: foldIntoRange(Math.round(n.m)), t: n.t, d: Number(n.d), f: Number(n.f) || null }))
+                .sort((a, b) => a.t - b.t);
+            if (!notes.length) throw new Error('no usable notes');
+            return {
+                title: String(data.title || fileName.replace(/\.json$/i, '')),
+                bpm: Math.min(200, Math.max(40, Number(data.bpm) || 80)),
+                notes
             };
         }
 
@@ -1889,8 +1906,8 @@
             const songs = [], failed = [];
             for (const file of fileList) {
                 try {
-                    if (!/\.midi?$/i.test(file.name)) throw new Error('not a .mid file');
-                    songs.push(parseStandardMidiFile(await file.arrayBuffer(), file.name));
+                    if (!/\.(midi?|json)$/i.test(file.name)) throw new Error('not a .mid or .json file');
+                    songs.push(parseSongFile(await file.arrayBuffer(), file.name));
                 } catch (err) {
                     failed.push(`${file.name} (${err.message})`);
                 }
@@ -1923,11 +1940,11 @@
             const response = await fetch(SONG_FOLDER);
             if (response.status === 404) return; // no midi folder yet
             if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
-            const files = (await response.json()).filter(f => /\.midi?$/i.test(f.name));
+            const files = (await response.json()).filter(f => /\.(midi?|json)$/i.test(f.name));
             for (const file of files) {
                 try {
                     const data = await (await fetch(file.download_url)).arrayBuffer();
-                    addSongOption(parseStandardMidiFile(data, file.name));
+                    addSongOption(parseSongFile(data, file.name));
                 } catch (err) {
                     console.warn(`Skipped ${file.name}:`, err);
                 }
