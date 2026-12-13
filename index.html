@@ -147,6 +147,10 @@
                 <span>☝️</span> One Hand
             </button>
 
+            <button id="toggle-backing" class="px-2.5 py-1 rounded-lg font-bold">
+                <span>🥁</span> Backing
+            </button>
+
             <button id="toggle-notes" class="px-2.5 py-1 rounded-lg font-bold bg-sky-500/30 text-sky-200 border border-sky-400/50 hover:bg-sky-500/40 transition flex items-center gap-1">
                 <span>🔤</span> Notes (C4)
             </button>
@@ -414,6 +418,55 @@
                 }
             }
 
+            // Accompaniment and drums have their own short voices, so they never cut off the child's notes
+            playBacking(midi, seconds) {
+                if (!this.ctx) return;
+                const now = this.ctx.currentTime;
+                const osc = this.ctx.createOscillator();
+                const gain = this.ctx.createGain();
+                osc.type = 'triangle';
+                osc.frequency.value = this.midiToFreq(midi);
+                gain.gain.setValueAtTime(0.0001, now);
+                gain.gain.linearRampToValueAtTime(0.09, now + 0.015);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+                osc.connect(gain).connect(this.output);
+                osc.start(now);
+                osc.stop(now + seconds);
+            }
+
+            playDrum(note) {
+                if (!this.ctx) return;
+                const now = this.ctx.currentTime;
+                const gain = this.ctx.createGain();
+                const kick = note === 35 || note === 36;
+                const snare = note >= 37 && note <= 40;
+                const length = kick ? 0.18 : snare ? 0.14 : 0.05;
+                gain.gain.setValueAtTime(kick ? 0.35 : snare ? 0.14 : 0.06, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + length);
+                gain.connect(this.output);
+                let source;
+                if (kick) {
+                    source = this.ctx.createOscillator();
+                    source.frequency.setValueAtTime(130, now);
+                    source.frequency.exponentialRampToValueAtTime(45, now + length);
+                    source.connect(gain);
+                } else {
+                    if (!this.noise) {
+                        this.noise = this.ctx.createBuffer(1, this.ctx.sampleRate / 4, this.ctx.sampleRate);
+                        const data = this.noise.getChannelData(0);
+                        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+                    }
+                    source = this.ctx.createBufferSource();
+                    source.buffer = this.noise;
+                    const filter = this.ctx.createBiquadFilter();
+                    filter.type = 'highpass';
+                    filter.frequency.value = snare ? 1200 : 6000;
+                    source.connect(filter).connect(gain);
+                }
+                source.start(now);
+                source.stop(now + length);
+            }
+
             noteOff(midi, immediate = false) {
                 if (!this.ctx || !this.activeVoices.has(midi)) return;
                 const voice = this.activeVoices.get(midi);
@@ -626,6 +679,7 @@
             let bpm = 100;
             let tempoTick = Infinity; // use the earliest tempo in the file
             const rawNotes = [];
+            const drums = [];
 
             for (let trk = 0; trk < numTracks; trk++) {
                 if (offset + 8 > view.byteLength) break;
@@ -662,7 +716,10 @@
                         const vel = view.getUint8(offset++);
                         const isNoteOn = (type === 0x90 && vel > 0);
                         const channel = status & 0x0F;
-                        if (channel === 9) continue; // drums are not piano notes
+                        if (channel === 9) { // drums play by themselves, never as tiles
+                            if (isNoteOn) drums.push({ m: note, t: absTicks / division });
+                            continue;
+                        }
                         const id = channel * 128 + note;
 
                         if (isNoteOn) {
@@ -707,7 +764,7 @@
 
             // Some files put drums on other channels, so check track names too
             for (let i = rawNotes.length - 1; i >= 0; i--) {
-                if (/drum|percussion/i.test(rawNotes[i].name())) rawNotes.splice(i, 1);
+                if (/drum|percussion/i.test(rawNotes[i].name())) drums.push(...rawNotes.splice(i, 1));
             }
 
             if (rawNotes.length === 0) {
@@ -748,12 +805,19 @@
                 return out;
             };
             const transposedNotes = toKeyboard(rawNotes);
+            // Real pitches, with copied tracks removed
+            const unique = list => [...new Map(list.map(n => {
+                const t = Number((n.t - firstBeat).toFixed(3));
+                return [`${n.m}@${t.toFixed(2)}`, { p: n.m, t, d: n.d || 0.25 }];
+            })).values()].sort((a, b) => a.t - b.t);
 
             return {
                 title: fileName.replace(/\.(mid|midi)$/i, ''),
                 bpm: Math.min(200, Math.max(40, bpm)),
                 notes: transposedNotes,
-                melody: toKeyboard(tune)
+                melody: toKeyboard(tune),
+                all: unique(rawNotes),
+                drums: unique(drums)
             };
         }
 
@@ -771,6 +835,9 @@
 
             // Kid Learning Aid Toggles
             oneHand: true,
+            backingOn: true,
+            backing: [],
+            backingIndex: 0,
             showNotes: true,
             showSolfege: true,
             showFingers: false,
@@ -951,6 +1018,18 @@
             }
         }
 
+        function playBackingUpTo(beat) {
+            const secondsPerBeat = 60 / (state.song.bpm * state.speed);
+            let note;
+            // "< beat" so that in Wait Mode a chord sounds when the child plays, not before
+            while ((note = state.backing[state.backingIndex]) && note.t < beat - 0.001) {
+                state.backingIndex++;
+                if (!state.backingOn || beat - note.t > 0.5) continue;
+                if (note.drum) synth.playDrum(note.p);
+                else synth.playBacking(note.p, Math.min(2, Math.max(0.15, note.d * secondsPerBeat)));
+            }
+        }
+
         function loadSong(songKey, customSongObj = null) {
             releaseAutoNotes();
             const song = customSongObj || BUILTIN_SONGS[songKey];
@@ -972,6 +1051,15 @@
             state.totalBeats = lastNote ? lastNote.t + lastNote.d + 1.5 : 8;
             state.currentBeat = -2.0;
             state.isCompleted = false;
+
+            // Everything the player isn't asked to play
+            const id = n => `${n.p}@${n.t.toFixed(2)}`;
+            const mine = new Set((state.oneHand ? melodyOnly(song.melody || song.notes) : song.all || [])
+                .filter(n => n.p !== undefined).map(id));
+            state.backing = (song.all || []).filter(n => !mine.has(id(n)))
+                .concat((song.drums || []).map(n => ({ ...n, drum: true })))
+                .sort((a, b) => a.t - b.t);
+            state.backingIndex = 0;
             state.score = 0;
             state.streak = 0;
             state.bestStreak = 0;
@@ -1612,6 +1700,7 @@
             }
 
             if (!state.isPlaying || !state.song) return;
+            playBackingUpTo(state.currentBeat);
 
             const beatsPerSec = (state.song.bpm / 60) * state.speed;
             let nextBeat = state.currentBeat + beatsPerSec * dt;
@@ -1903,6 +1992,11 @@
             loadSong(state.currentSongKey, state.song);
             showToast(state.oneHand ? '☝️ One hand: melody only' : '🙌 Full song');
         });
+        wireToggleButton(
+            'toggle-backing', 'backingOn',
+            'bg-orange-500/40 text-orange-100 border-orange-400/60',
+            'bg-slate-800/60 text-slate-400 border-slate-600/50 hover:bg-slate-700/60'
+        );
         wireToggleButton(
             'toggle-notes', 'showNotes',
             'bg-sky-500/30 text-sky-200 border-sky-400/50 hover:bg-sky-500/40',
